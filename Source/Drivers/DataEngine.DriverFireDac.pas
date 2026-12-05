@@ -124,6 +124,72 @@ uses
   DataEngine.CacheManager,
   DataEngine.DriverFireDacBulkLoader;
 
+function _IsCanonicalUuid36(const AValue: string): Boolean;
+var
+  LIdx: Integer;
+  LCh: Char;
+begin
+  if Length(AValue) <> 36 then
+    Exit(False);
+  for LIdx := 1 to 36 do
+  begin
+    LCh := AValue[LIdx];
+    if LIdx in [9, 14, 19, 24] then
+    begin
+      if LCh <> '-' then
+        Exit(False);
+    end
+    else if not CharInSet(LCh, ['0'..'9', 'a'..'f', 'A'..'F']) then
+      Exit(False);
+  end;
+  Result := True;
+end;
+
+function _IsJsonPayload(const AValue: string): Boolean;
+var
+  LTrim: string;
+  LLen: Integer;
+  LFirst: Char;
+  LLast: Char;
+begin
+  LTrim := Trim(AValue);
+  LLen := Length(LTrim);
+  if LLen < 2 then
+    Exit(False);
+  LFirst := LTrim[1];
+  LLast := LTrim[LLen];
+  Result := ((LFirst = '{') and (LLast = '}') and ((LLen = 2) or (Pos(':', LTrim) > 0))) or
+            ((LFirst = '[') and (LLast = ']'));
+end;
+
+procedure _NormalizePgTypedParams(const ADriver: TDriverName; const ATarget: TFDQuery);
+var
+  LFor: Integer;
+  LFDParam: TFDParam;
+  LStr: string;
+begin
+  if (ADriver <> dnPostgreSQL) or (ATarget = nil) then
+    Exit;
+
+  for LFor := 0 to ATarget.Params.Count - 1 do
+  begin
+    LFDParam := ATarget.Params[LFor];
+    if LFDParam.IsNull or (LFDParam.DataTypeName <> '') then
+      Continue;
+    if LFDParam.DataType in [ftString, ftWideString, ftFixedChar, ftFixedWideChar, ftMemo, ftWideMemo] then
+    begin
+      LStr := Trim(LFDParam.AsString);
+      if _IsCanonicalUuid36(LStr) then
+      begin
+        LFDParam.DataType := ftGuid;
+        LFDParam.AsGUID := StringToGUID('{' + LStr + '}');
+      end
+      else if _IsJsonPayload(LStr) then
+        LFDParam.DataTypeName := 'jsonb';
+    end;
+  end;
+end;
+
 { TFDQueryHelper }
 
 function TFDQueryHelper.AsParams: TParams;
@@ -197,6 +263,7 @@ begin
 
     if Assigned(AParams) then
       LExeSQL.Params.Assign(AParams);
+    _NormalizePgTypedParams(FDriver, LExeSQL);
 
     LExeSQL.Prepare;
     LExeSQL.Execute;
@@ -424,6 +491,7 @@ begin
         LFDParam.Value := LParam.Value;
     end;
   end;
+  _NormalizePgTypedParams(FDriver, ATarget);
 end;
 
 function TDriverQueryFireDAC._InternalExecuteQuery: IDBDataSet;

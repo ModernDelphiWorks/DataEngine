@@ -79,6 +79,8 @@ type
   private
     FFDQuery: TFDQuery;
     function _GetTransactionActive: TFDTransaction;
+    procedure _SyncParamsFromFD;
+    procedure _SyncParamsToFD(const ATarget: TFDQuery);
   protected
     procedure _SetCommandText(const ACommandText: String); override;
     function _GetCommandText: String; override;
@@ -122,6 +124,72 @@ uses
   DataEngine.CacheManager,
   DataEngine.DriverFireDacBulkLoader;
 
+function _IsCanonicalUuid36(const AValue: string): Boolean;
+var
+  LIdx: Integer;
+  LCh: Char;
+begin
+  if Length(AValue) <> 36 then
+    Exit(False);
+  for LIdx := 1 to 36 do
+  begin
+    LCh := AValue[LIdx];
+    if LIdx in [9, 14, 19, 24] then
+    begin
+      if LCh <> '-' then
+        Exit(False);
+    end
+    else if not CharInSet(LCh, ['0'..'9', 'a'..'f', 'A'..'F']) then
+      Exit(False);
+  end;
+  Result := True;
+end;
+
+function _IsJsonPayload(const AValue: string): Boolean;
+var
+  LTrim: string;
+  LLen: Integer;
+  LFirst: Char;
+  LLast: Char;
+begin
+  LTrim := Trim(AValue);
+  LLen := Length(LTrim);
+  if LLen < 2 then
+    Exit(False);
+  LFirst := LTrim[1];
+  LLast := LTrim[LLen];
+  Result := ((LFirst = '{') and (LLast = '}') and ((LLen = 2) or (Pos(':', LTrim) > 0))) or
+            ((LFirst = '[') and (LLast = ']'));
+end;
+
+procedure _NormalizePgTypedParams(const ADriver: TDriverName; const ATarget: TFDQuery);
+var
+  LFor: Integer;
+  LFDParam: TFDParam;
+  LStr: string;
+begin
+  if (ADriver <> dnPostgreSQL) or (ATarget = nil) then
+    Exit;
+
+  for LFor := 0 to ATarget.Params.Count - 1 do
+  begin
+    LFDParam := ATarget.Params[LFor];
+    if LFDParam.IsNull or (LFDParam.DataTypeName <> '') then
+      Continue;
+    if LFDParam.DataType in [ftString, ftWideString, ftFixedChar, ftFixedWideChar, ftMemo, ftWideMemo] then
+    begin
+      LStr := Trim(LFDParam.AsString);
+      if _IsCanonicalUuid36(LStr) then
+      begin
+        LFDParam.DataType := ftGuid;
+        LFDParam.AsGUID := StringToGUID('{' + LStr + '}');
+      end
+      else if _IsJsonPayload(LStr) then
+        LFDParam.DataTypeName := 'jsonb';
+    end;
+  end;
+end;
+
 { TFDQueryHelper }
 
 function TFDQueryHelper.AsParams: TParams;
@@ -132,6 +200,8 @@ begin
   for LFor := 0 to Self.Params.Count - 1 do
   begin
     Result.Add;
+    Result[LFor].Name := Self.Params[LFor].Name;
+    Result[LFor].ParamType := Self.Params[LFor].ParamType;
     Result[LFor].DataType := Self.Params[LFor].DataType;
     Result[LFor].Value := Self.Params[LFor].Value;
   end;
@@ -193,6 +263,7 @@ begin
 
     if Assigned(AParams) then
       LExeSQL.Params.Assign(AParams);
+    _NormalizePgTypedParams(FDriver, LExeSQL);
 
     LExeSQL.Prepare;
     LExeSQL.Execute;
@@ -375,12 +446,59 @@ begin
   inherited;
 end;
 
+procedure TDriverQueryFireDAC._SyncParamsFromFD;
+var
+  LFor: Int16;
+  LParams: TParams;
+  LParam: TParam;
+begin
+  // Populate the TParams owned by TDriverQuery once per SQL assignment so
+  // ParamByName/Params edits persist across reads without leaking TParams.
+  LParams := inherited _GetParams;
+  LParams.Clear;
+  for LFor := 0 to FFDQuery.Params.Count - 1 do
+  begin
+    LParam := LParams.Add as TParam;
+    LParam.Name := FFDQuery.Params[LFor].Name;
+    LParam.ParamType := FFDQuery.Params[LFor].ParamType;
+    LParam.DataType := FFDQuery.Params[LFor].DataType;
+    if not FFDQuery.Params[LFor].IsNull then
+      LParam.Value := FFDQuery.Params[LFor].Value;
+  end;
+end;
+
+procedure TDriverQueryFireDAC._SyncParamsToFD(const ATarget: TFDQuery);
+var
+  LFor: Integer;
+  LParams: TParams;
+  LParam: TParam;
+  LFDParam: TFDParam;
+begin
+  LParams := inherited _GetParams;
+  for LFor := 0 to LParams.Count - 1 do
+  begin
+    LParam := LParams[LFor];
+    LFDParam := ATarget.Params.FindParam(LParam.Name);
+    if Assigned(LFDParam) then
+    begin
+      if LParam.ParamType <> ptUnknown then
+        LFDParam.ParamType := LParam.ParamType;
+      if LParam.DataType <> ftUnknown then
+        LFDParam.DataType := LParam.DataType;
+      if LParam.IsNull then
+        LFDParam.Clear
+      else
+        LFDParam.Value := LParam.Value;
+    end;
+  end;
+  _NormalizePgTypedParams(FDriver, ATarget);
+end;
+
 function TDriverQueryFireDAC._InternalExecuteQuery: IDBDataSet;
 var
   LDataSet: TFDQuery;
   LTransaction: TFDTransaction;
   LParams: TParams;
-  LFor: Int16;
   LHasMetadataCache: Boolean;
 begin
   LDataSet := TFDQuery.Create(nil);
@@ -406,17 +524,7 @@ begin
     end;
 
     try
-      if FFDQuery.Params.Count > 0 then
-      begin
-        for LFor := 0 to FFDQuery.Params.Count - 1 do
-        begin
-          if not Assigned(FFDQuery.Params[LFor]) then
-            raise Exception.Create('Invalid or unassigned parameter.');
-
-          LDataSet.Params[LFor].DataType := FFDQuery.Params[LFor].DataType;
-          LDataSet.Params[LFor].Value := FFDQuery.Params[LFor].Value;
-        end;
-      end;
+      _SyncParamsToFD(LDataSet);
       if LDataSet.SQL.Text = '' then
         raise Exception.Create('SQL statement is empty. Cannot execute the query.');
 
@@ -482,19 +590,8 @@ begin
 end;
 
 function TDriverQueryFireDAC._GetParams: TParams;
-var
-  LSnapshot: TParams;
 begin
-  // The copy of the native params lives in the TParams owned by TDriverQuery, which frees it in its
-  // destructor; each read refreshes its content. Returning AsParams directly created a new TParams on
-  // every read (the core reads Params for the monitor and the cache on every command) and nobody freed it.
   Result := inherited _GetParams;
-  LSnapshot := FFDQuery.AsParams;
-  try
-    Result.Assign(LSnapshot);
-  finally
-    LSnapshot.Free;
-  end;
 end;
 
 function TDriverQueryFireDAC._GetTransactionActive: TFDTransaction;
@@ -504,11 +601,12 @@ end;
 
 function TDriverQueryFireDAC.ParamByName(const AValue: string): TParam;
 begin
-  Result := TParam(FFDQuery.ParamByName(AValue));
+  Result := (inherited _GetParams).ParamByName(AValue);
 end;
 
 procedure TDriverQueryFireDAC.Prepare;
 begin
+  _SyncParamsToFD(FFDQuery);
   FFDQuery.Prepare;
 end;
 
@@ -520,6 +618,7 @@ end;
 procedure TDriverQueryFireDAC._SetCommandText(const ACommandText: String);
 begin
   FFDQuery.SQL.Text := ACommandText;
+  _SyncParamsFromFD;
 end;
 
 procedure TDriverQueryFireDAC._InternalExecuteDirect;
@@ -532,8 +631,7 @@ begin
     LExeSQL.Transaction := _GetTransactionActive;
     LExeSQL.SQL.Text := FFDQuery.SQL.Text;
 
-    if FFDQuery.Params.Count > 0 then
-      LExeSQL.Params.Assign(FFDQuery.Params);
+    _SyncParamsToFD(LExeSQL);
 
     LExeSQL.Prepare;
     LExeSQL.Execute;

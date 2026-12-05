@@ -52,6 +52,10 @@ type
     [Test]
     procedure TestExecuteDirectParams;
     [Test]
+    procedure TestQueryParamByNameExecuteDirect;
+    [Test]
+    procedure TestQueryParamByNameExecuteQuery;
+    [Test]
     procedure TestExecuteScript;
     [Test]
     procedure TestAddScript;
@@ -152,6 +156,42 @@ begin
   finally
     LParams.Free;
   end;
+end;
+
+procedure TTestDriverConnection.TestQueryParamByNameExecuteDirect;
+var
+  LRandon: String;
+  LValue: String;
+begin
+  LRandon := IntToStr(Random(9999));
+
+  FDBQuery := FDBConnection.CreateQuery;
+  FDBQuery.CommandText := cSQLUPDATEPARAM;
+  FDBQuery.ParamByName('CLIENT_NAME').AsString := cDESCRIPTION + LRandon;
+  FDBQuery.ParamByName('CLIENT_ID').AsInteger := 1;
+  FDBQuery.ExecuteDirect;
+
+  FDBResultSet := FDBConnection.CreateDataSet(Format(cSQLSELECT, ['1']));
+  LValue := FDBResultSet.FieldByName('CLIENT_NAME').AsString;
+
+  Assert.AreEqual(cDESCRIPTION + LRandon, LValue);
+end;
+
+procedure TTestDriverConnection.TestQueryParamByNameExecuteQuery;
+var
+  LValue: String;
+  LQuery: IDBQuery;
+  LDataSet: IDBDataSet;
+begin
+  LQuery := FDBConnection.CreateQuery;
+  LQuery.CommandText := 'SELECT CLIENT_NAME FROM CLIENT WHERE CLIENT_ID = :CLIENT_ID';
+  LQuery.ParamByName('CLIENT_ID').AsInteger := 1;
+  LDataSet := LQuery.ExecuteQuery;
+  LValue := LDataSet.FieldByName('CLIENT_NAME').AsString;
+
+  Assert.IsFalse(LValue.IsEmpty, 'CLIENT_NAME should not be empty');
+  Assert.AreEqual(1, LQuery.Params.Count, 'Persistent FParams should preserve parameter count');
+  Assert.AreEqual('CLIENT_ID', LQuery.Params[0].Name);
 end;
 
 procedure TTestDriverConnection.TestExecuteScript;
